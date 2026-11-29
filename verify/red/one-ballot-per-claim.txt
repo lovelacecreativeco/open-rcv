@@ -1,7 +1,7 @@
-seeded defect: Open-mode voter token made fresh per submit instead of pinned at load (src/routes/voter.tsx, copy at /private/tmp/claude-501/-Users-brianlovelace-lacc-film-rcv/c822c160-2ad7-4084-87bc-e227720b4c96/scratchpad/red2/claim)
+seeded defect: Open-mode voter token made fresh per submit instead of pinned at load (src/routes/voter.tsx, copy at <scratch copy>)
 raw vitest output, leading indentation stripped:
 
-RUN  v4.1.12 /private/tmp/claude-501/-Users-brianlovelace-lacc-film-rcv/c822c160-2ad7-4084-87bc-e227720b4c96/scratchpad/red2/claim
+RUN  v4.1.12 <scratch copy>
 
 ❯ test/vote.test.ts (20 tests | 1 failed | 19 skipped) 30ms
 × F1: two simultaneous submits from one browser in Open mode count once 29ms
