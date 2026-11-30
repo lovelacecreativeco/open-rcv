@@ -13,8 +13,13 @@ import {
   localTime, MAX_CODES_PER_BATCH, newCodes, ordinal, pollEntries, run, stillCounting,
   type Ballot, type Book, type Code, type Entry, type Poll,
 } from "../db";
-import { clearLockouts, doorCodeLive, loginBlocked, newPin, noteWrongLogin, scanToken, SCAN_STEP } from "../guards";
-import { AdminBook, AdminBooks, AdminBrand, AdminHome, AdminLogin, AdminPoll, AdminSetup, PrintSlips, VotingScreen } from "../views/admin";
+import { accountBlocked, clearLockouts, doorCodeLive, loginBlocked, newPin, noteWrongAccount, noteWrongLogin, scanToken, SCAN_STEP } from "../guards";
+import {
+  accountByEmail, burnHash, canManage, checkPassword, cleanEmail, emailOk, getAccount, hashPassword, MAIN_ADMIN, meOf, newEpoch,
+  newPasscode, ownedBy, ownerFor, passwordProblem, tidyPasscode, type Account, type Me,
+} from "../accounts";
+import { CHALLENGE_MS, newChallenge, verifyAssertion, verifyRegistration, type Expect, type StoredPasskey } from "../webauthn";
+import { AdminAccount, AdminAccounts, AdminBook, AdminBooks, AdminBrand, AdminHome, AdminLogin, AdminPoll, AdminSetup, PrintSlips, VotingScreen } from "../views/admin";
 import { errorPage } from "../views/layout";
 import { article } from "../brand";
 import { contrastWarnings, LOGO_KEY, LOGO_MAX_BYTES, OVERRIDES_KEY, parseOverrides, readBrandForm, sniffImage, type BrandOverrides } from "../brand-ui";
@@ -27,8 +32,9 @@ const ADMIN_DEVICE_MAX_AGE = 365 * 24 * 3600;
 const SCREEN_MAX_AGE = 12 * 3600;
 const intParam = (v: string | undefined) => (/^\d{1,9}$/.test(v ?? "") ? Number(v) : NaN);
 
-// An admin session is good for 12 hours, for the current ADMIN_PASSWORD, and until the next
-// logout from any device (logout moves the epoch, so a copied cookie dies with it).
+// A session is good for 12 hours and until the next logout from any device (logout moves the
+// epoch, so a copied cookie dies with it). The main admin's also ends when ADMIN_PASSWORD changes;
+// an account's also ends when the admin resets or turns it off.
 async function adminFingerprint(c: C): Promise<string> {
   return (await hmacHex(c.get("secret"), `admin-pw:${c.env.ADMIN_PASSWORD ?? ""}`)).slice(0, 16);
 }
@@ -36,76 +42,215 @@ async function adminEpoch(c: C): Promise<string> {
   const row = await first<{ value: string }>(c, "SELECT value FROM settings WHERE key = 'admin_epoch'");
   return row?.value ?? "0";
 }
-export async function adminSessionOk(c: C): Promise<boolean> {
+const bumpAdminEpoch = (c: C) =>
+  run(c, "INSERT INTO settings (key, value) VALUES ('admin_epoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", randomHex(8));
+
+/** Who is signed in, or null. Sets c.get("me"). */
+export async function currentMe(c: C): Promise<Me | null> {
   const s = sess(c);
-  if (!s.admin || typeof s.adminAt !== "number" || c.get("now") - s.adminAt > ADMIN_SESSION_S * 1000) return false;
-  return s.adminFp === (await adminFingerprint(c)) && s.adminEpoch === (await adminEpoch(c));
+  if (!s.admin || typeof s.adminAt !== "number" || c.get("now") - s.adminAt > ADMIN_SESSION_S * 1000) return null;
+  if (s.uid) {
+    const a = await getAccount(c, s.uid);
+    if (!a || a.disabled || !s.uep || !safeEqual(s.uep, a.epoch)) return null;
+    c.set("me", meOf(a));
+    return c.get("me");
+  }
+  if (adminPasswordProblem(c.env)) return null;
+  if (s.adminFp !== (await adminFingerprint(c)) || s.adminEpoch !== (await adminEpoch(c))) return null;
+  c.set("me", MAIN_ADMIN);
+  return MAIN_ADMIN;
+}
+export async function adminSessionOk(c: C): Promise<boolean> {
+  return !!(await currentMe(c));
+}
+/** May the signed-in organizer run this poll? */
+export async function canManagePoll(c: C, poll: Poll): Promise<boolean> {
+  const me = await currentMe(c);
+  return !!me && canManage(me, poll.owner_id);
 }
 
-async function trustedAdminDevice(c: C): Promise<boolean> {
+async function startSession(c: C, account: Account | null) {
+  clearSession(c);
+  const s = touch(c);
+  s.admin = true;
+  s.adminAt = c.get("now");
+  if (account) {
+    s.uid = account.id;
+    s.uep = account.epoch;
+    await run(c, "UPDATE account SET last_login_at = ? WHERE id = ?", c.get("now"), account.id);
+  } else {
+    s.adminFp = await adminFingerprint(c);
+    s.adminEpoch = await adminEpoch(c);
+  }
+  setCookie(c, ADMIN_DEVICE_COOKIE, await sign(c.get("secret"), "admin-device", account ? `acct:${account.id}` : "admin"), {
+    path: "/", maxAge: ADMIN_DEVICE_MAX_AGE, httpOnly: true, sameSite: "Lax", secure: isHttps(c),
+  });
+}
+
+/** A laptop that signed in before: to the main admin ("admin") or to one account ("acct:<id>"). */
+async function trustedDevice(c: C): Promise<string | null> {
   const tok = getCookie(c, ADMIN_DEVICE_COOKIE);
-  return !!tok && (await unsign(c.get("secret"), "admin-device", tok, ADMIN_DEVICE_MAX_AGE)) === "admin";
+  const v = tok ? await unsign<string>(c.get("secret"), "admin-device", tok, ADMIN_DEVICE_MAX_AGE) : null;
+  return typeof v === "string" ? v : null;
+}
+
+// ── Passkey ceremonies: the expected site and a one-time challenge in the session ──
+function rpId(c: C): string {
+  return new URL(c.req.url).hostname;
+}
+function origins(c: C): string[] {
+  const out = [new URL(c.req.url).origin];
+  const pub = (c.env.PUBLIC_URL ?? "").trim();
+  if (pub) try { out.push(new URL(pub).origin); } catch { /* not a URL */ }
+  return out;
+}
+function issueChallenge(c: C, kind: "get" | "create"): string {
+  const ch = newChallenge();
+  touch(c).wa = [ch, c.get("now"), kind];
+  return ch;
+}
+/** The challenge for this ceremony, used up: a second try needs a new one. */
+function takeChallenge(c: C, kind: "get" | "create"): Expect | null {
+  const wa = sess(c).wa;
+  if (!wa) return null;
+  delete touch(c).wa;
+  if (wa[2] !== kind || c.get("now") - wa[1] > CHALLENGE_MS) return null;
+  return { challenge: wa[0], rpId: rpId(c), origins: origins(c) };
 }
 
 // ── Login ────────────────────────────────────────────────────────────────────
-admin.get("/login", (c) => {
+admin.get("/login", async (c) => {
   const problem = adminPasswordProblem(c.env);
   if (problem) return AdminSetup(c, problem);
+  if (await currentMe(c)) return c.redirect("/admin");
   return AdminLogin(c);
 });
 
 admin.post("/login", async (c) => {
   const problem = adminPasswordProblem(c.env);
   if (problem) return AdminSetup(c, problem);
+  const f = c.get("form");
+  const email = cleanEmail(f.email ?? "");
+  const typed = f.password ?? "";
+  const device = await trustedDevice(c);
   // A laptop that logged in before is never locked out, so a voter flooding
   // wrong passwords from the same WiFi can't stop the organizer.
-  if (!(await trustedAdminDevice(c)) && (await loginBlocked(c))) {
+  if (!device && (await loginBlocked(c))) {
     flash(c, "Too many wrong passwords on this network. Wait 10 minutes, or log in from a laptop that has logged in to admin before.", "error");
-    return AdminLogin(c, 429);
+    return AdminLogin(c, 429, email);
   }
-  const typed = c.get("form").password ?? "";
-  if (safeEqual(typed, c.env.ADMIN_PASSWORD!)) {
-    clearSession(c);
-    const s = touch(c);
-    s.admin = true;
-    s.adminAt = c.get("now");
-    s.adminFp = await adminFingerprint(c);
-    s.adminEpoch = await adminEpoch(c);
-    setCookie(c, ADMIN_DEVICE_COOKIE, await sign(c.get("secret"), "admin-device", "admin"), {
-      path: "/", maxAge: ADMIN_DEVICE_MAX_AGE, httpOnly: true, sameSite: "Lax", secure: isHttps(c),
-    });
-    return c.redirect("/admin");
+  if (!email) {
+    if (safeEqual(typed, c.env.ADMIN_PASSWORD!)) { await startSession(c, null); return c.redirect("/admin"); }
+    await noteWrongLogin(c);
+    flash(c, "Incorrect password.", "error");
+    return AdminLogin(c, 200, email);
   }
-  await noteWrongLogin(c);
-  flash(c, "Incorrect password.", "error");
-  return AdminLogin(c);
+  const a = await accountByEmail(c, email);
+  if (a && device !== `acct:${a.id}` && (await accountBlocked(c, a.id))) {
+    flash(c, "Too many wrong passwords for this account. Wait 10 minutes, or ask the admin to reset your login.", "error");
+    return AdminLogin(c, 429, email);
+  }
+  let ok = false;
+  if (a) {
+    ok = await checkPassword(typed, a.pass_hash);
+    if (!ok && a.must_change) ok = await checkPassword(tidyPasscode(typed), a.pass_hash);
+  } else await burnHash(typed);
+  if (!a || !ok) {
+    await noteWrongLogin(c);
+    if (a) await noteWrongAccount(c, a.id);
+    flash(c, "Incorrect email or password.", "error");
+    return AdminLogin(c, 200, email);
+  }
+  if (a.disabled) {
+    flash(c, "This account is turned off. Ask the admin to turn it back on.", "error");
+    return AdminLogin(c, 403, email);
+  }
+  await startSession(c, a);
+  return c.redirect(a.must_change ? "/admin/account" : "/admin");
+});
+
+// Passkey sign-in. The passkey names its account, so no email is needed.
+admin.post("/login/passkey/options", async (c) => {
+  if (adminPasswordProblem(c.env)) return c.json({ error: "Admin is not set up yet." }, 503);
+  return c.json({ challenge: issueChallenge(c, "get"), rpId: rpId(c), timeout: CHALLENGE_MS });
+});
+
+admin.post("/login/passkey", async (c) => {
+  if (adminPasswordProblem(c.env)) return c.json({ error: "Admin is not set up yet." }, 503);
+  const f = c.get("form");
+  const x = takeChallenge(c, "get");
+  if (!x) return c.json({ error: "That took too long. Try again." }, 400);
+  if (!(await trustedDevice(c)) && (await loginBlocked(c))) return c.json({ error: "Too many failed sign-ins on this network. Wait 10 minutes." }, 429);
+  const key = await first<StoredPasskey & { account_id: number; rp_id: string }>(c, "SELECT * FROM passkey WHERE id = ?", f.id ?? "");
+  const result = key && key.rp_id === x.rpId ? await verifyAssertion(f, key, x) : "unknown passkey";
+  if (typeof result === "string") {
+    await noteWrongLogin(c);
+    return c.json({ error: key ? "That passkey didn't check out. Try again, or use your password." : "This passkey isn't registered here. It may have been removed. Use your password." }, 401);
+  }
+  let account: Account | null = null;
+  if (key!.account_id !== 0) {
+    account = await getAccount(c, key!.account_id);
+    if (!account) return c.json({ error: "This passkey's account is gone." }, 401);
+    if (account.disabled) return c.json({ error: "This account is turned off. Ask the admin to turn it back on." }, 403);
+  }
+  await run(c, "UPDATE passkey SET sign_count = ?, last_used_at = ? WHERE id = ?", result, c.get("now"), key!.id);
+  await startSession(c, account);
+  return c.json({ ok: true, next: account?.must_change ? "/admin/account" : "/admin" });
 });
 
 admin.post("/logout", async (c) => {
-  if (await adminSessionOk(c)) await run(c, "INSERT INTO settings (key, value) VALUES ('admin_epoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", randomHex(8));
+  const me = await currentMe(c);
+  if (me?.id) await run(c, "UPDATE account SET epoch = ? WHERE id = ?", newEpoch(), me.id);
+  else if (me) await bumpAdminEpoch(c);
   clearSession(c);
   return c.redirect("/admin/login");
 });
 
-// Everything below needs the admin session.
+// Everything below needs a session. A new passcode must be swapped for a password first.
 admin.use("*", async (c, next) => {
-  if (!(await adminSessionOk(c))) {
+  const me = await currentMe(c);
+  if (!me) {
     if (sess(c).admin) clearSession(c);
     return c.redirect("/admin/login");
   }
+  if (me.mustChange && !(c.req.path === "/admin/account" || c.req.path === "/admin/account/password")) return c.redirect("/admin/account");
   await next();
   c.header("Cache-Control", "no-store");
 });
 
+/** Admin-only pages (Branding, Accounts). Faculty get a plain refusal. */
+const adminOnly = async (c: C, next: () => Promise<void>) => {
+  if (c.get("me").role !== "admin") return errorPage(c, "Admins only", "Only an admin can change this. Ask the admin.", 403);
+  await next();
+};
+admin.use("/brand", adminOnly);
+admin.use("/brand/*", adminOnly);
+admin.use("/accounts", adminOnly);
+admin.use("/accounts/*", adminOnly);
+
 // ── Poll list ────────────────────────────────────────────────────────────────
-export interface PollSummary extends Poll { entries: number; ballots: number }
+export interface PollSummary extends Poll { entries: number; ballots: number; owner_name: string | null }
+
+/** The code books this organizer may use, newest first. */
+function myBooks(c: C) {
+  const [w, a] = ownedBy(c.get("me"));
+  return all<Book>(c, `SELECT * FROM code_book WHERE ${w} ORDER BY created_at DESC, id DESC`, ...a);
+}
+/** One code book, if this organizer may use it. */
+async function myBook(c: C, raw: string | undefined): Promise<Book | null> {
+  const b = /^\d{1,9}$/.test(raw ?? "") ? await first<Book>(c, "SELECT * FROM code_book WHERE id = ?", Number(raw)) : null;
+  return b && canManage(c.get("me"), b.owner_id) ? b : null;
+}
+const newBook = async (c: C, name: string) =>
+  (await first<Book>(c, "INSERT INTO code_book (name, created_at, owner_id) VALUES (?, ?, ?) RETURNING *", name, Date.now(), ownerFor(c.get("me"))))!;
 
 admin.get("/", async (c) => {
+  const [w, a] = ownedBy(c.get("me"), "p.owner_id");
   const polls = await all<PollSummary>(c,
     "SELECT p.*, (SELECT COUNT(*) FROM entry e WHERE e.poll_id = p.id) AS entries, " +
-    "(SELECT COUNT(*) FROM ballot b WHERE b.poll_id = p.id AND b.voided = 0) AS ballots FROM poll p ORDER BY p.created_at DESC, p.id DESC");
-  const books = await all<Book>(c, "SELECT * FROM code_book ORDER BY created_at DESC, id DESC");
-  return AdminHome(c, polls, books);
+    "(SELECT COUNT(*) FROM ballot b WHERE b.poll_id = p.id AND b.voided = 0) AS ballots, ac.name AS owner_name " +
+    `FROM poll p LEFT JOIN account ac ON ac.id = p.owner_id WHERE ${w} ORDER BY p.created_at DESC, p.id DESC`, ...a);
+  return AdminHome(c, polls, await myBooks(c));
 });
 
 const readTopN = (raw: string | undefined, dflt = 5) => {
@@ -121,22 +266,23 @@ admin.post("/polls/create", async (c) => {
   const requireCode = f.require_code === "1";
   let bookId: number | null = null;
   if (requireCode) {
-    const choice = f.book ?? "new";
-    const book = /^\d+$/.test(choice) ? await first<Book>(c, "SELECT * FROM code_book WHERE id = ?", Number(choice)) : null;
-    bookId = book ? book.id : (await first<{ id: number }>(c, "INSERT INTO code_book (name, created_at) VALUES (?, ?) RETURNING id", `${name} codes`, Date.now()))!.id;
+    const book = await myBook(c, f.book);
+    bookId = book ? book.id : (await newBook(c, `${name} codes`)).id;
   }
   const r = await first<{ id: number }>(c,
-    "INSERT INTO poll (name, description, top_n, require_code, require_pin, require_scan, shuffle, book_id, created_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id",
+    "INSERT INTO poll (name, description, top_n, require_code, require_pin, require_scan, shuffle, book_id, created_at, owner_id) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id",
     name, desc, readTopN(f.top_n), requireCode ? 1 : 0, f.room === "pin" || f.require_pin === "1" ? 1 : 0, f.room === "scan" ? 1 : 0,
-    f.shuffle === "1" ? 1 : 0, bookId, Date.now());
+    f.shuffle === "1" ? 1 : 0, bookId, Date.now(), ownerFor(c.get("me")));
   flash(c, `Poll "${name}" created.`);
   return c.redirect(`/admin/polls/${r!.id}`);
 });
 
 // ── Load the poll for /polls/:id/* ───────────────────────────────────────────
+/** The poll in the URL, if this organizer may run it. Someone else's poll reads as not found. */
 async function loadPoll(c: C): Promise<Poll | null> {
   const id = intParam(c.req.param("id"));
-  return Number.isNaN(id) ? null : getPoll(c, id);
+  const poll = Number.isNaN(id) ? null : await getPoll(c, id);
+  return poll && canManage(c.get("me"), poll.owner_id) ? poll : null;
 }
 const notFound = (c: C) => errorPage(c, "Page not found", "That poll doesn't exist any more.");
 const toPoll = (c: C, id: number, hash = "") => c.redirect(`/admin/polls/${id}${hash}`);
@@ -221,7 +367,7 @@ admin.get("/polls/:id", async (c) => {
   const tiePlaces = placements.filter((p) => p.rounds.some((r) => r.note)).map((p) => p.place);
   const book = poll.book_id ? await first<Book>(c, "SELECT * FROM code_book WHERE id = ?", poll.book_id) : null;
   const bookPolls = poll.book_id ? await count(c, "SELECT COUNT(*) AS n FROM poll WHERE book_id = ?", poll.book_id) : 0;
-  const books = await all<Book>(c, "SELECT * FROM code_book ORDER BY created_at DESC, id DESC");
+  const books = await myBooks(c);
   const sources = await importSources(c, poll);
   const door = poll.require_scan && poll.is_open ? doorCodeLive(poll, now) : "";
 
@@ -331,7 +477,7 @@ admin.post("/polls/:id/codes/require", async (c) => {
   const mode = c.get("form").mode;
   const want = mode === "codes" ? 1 : mode === "open" ? 0 : poll.require_code ? 0 : 1;
   let bookId = poll.book_id;
-  if (want && !bookId) bookId = (await first<{ id: number }>(c, "INSERT INTO code_book (name, created_at) VALUES (?, ?) RETURNING id", `${poll.name} codes`, Date.now()))!.id;
+  if (want && !bookId) bookId = (await newBook(c, `${poll.name} codes`)).id;
   await run(c, "UPDATE poll SET require_code = ?, book_id = ? WHERE id = ?", want, bookId, poll.id);
   flash(c, want ? "Guarded voting: each voter needs a printed ballot code."
     : "Open voting: anyone with the link or the QR on the screen can vote, once per browser. A private window counts as a new browser.");
@@ -357,9 +503,9 @@ admin.post("/polls/:id/book", async (c) => {
   const f = c.get("form");
   let book: Book | null;
   if (f.book === "new") {
-    book = await first<Book>(c, "INSERT INTO code_book (name, created_at) VALUES (?, ?) RETURNING *", (f.name ?? "").trim() || `${poll.name} codes`, Date.now());
+    book = await newBook(c, (f.name ?? "").trim().slice(0, 200) || `${poll.name} codes`);
   } else {
-    book = /^\d+$/.test(f.book ?? "") ? await first<Book>(c, "SELECT * FROM code_book WHERE id = ?", Number(f.book)) : null;
+    book = await myBook(c, f.book);
     if (!book) return errorPage(c, "Page not found", "That code book doesn't exist.");
   }
   await run(c, "UPDATE poll SET book_id = ? WHERE id = ?", book!.id, poll.id);
@@ -463,10 +609,11 @@ screen.get("/screen/:token", async (c) => {
 export interface BookSummary extends Book { codes: number; printed: number; polls: number }
 
 admin.get("/books", async (c) => {
+  const [w, a] = ownedBy(c.get("me"), "b.owner_id");
   const books = await all<BookSummary>(c,
     "SELECT b.*, (SELECT COUNT(*) FROM ballot_code x WHERE x.book_id = b.id) AS codes, " +
     "(SELECT COUNT(*) FROM ballot_code x WHERE x.book_id = b.id AND x.printed_at IS NOT NULL) AS printed, " +
-    "(SELECT COUNT(*) FROM poll p WHERE p.book_id = b.id) AS polls FROM code_book b ORDER BY b.created_at DESC, b.id DESC");
+    `(SELECT COUNT(*) FROM poll p WHERE p.book_id = b.id) AS polls FROM code_book b WHERE ${w} ORDER BY b.created_at DESC, b.id DESC`, ...a);
   return AdminBooks(c, books);
 });
 
@@ -483,7 +630,7 @@ function readCount(c: C): number {
 admin.post("/books/create", async (c) => {
   const name = (c.get("form").name ?? "").trim().slice(0, 200);
   if (!name) { flash(c, 'Give the code book a name, e.g. "Fall showcase audience".', "error"); return c.redirect("/admin/books"); }
-  const book = (await first<{ id: number }>(c, "INSERT INTO code_book (name, created_at) VALUES (?, ?) RETURNING id", name, Date.now()))!;
+  const book = await newBook(c, name);
   const n = readCount(c);
   if (n) await newCodes(c, book.id, n);
   flash(c, `Code book "${name}" created${n ? ` with ${n} codes` : ""}.`);
@@ -491,8 +638,7 @@ admin.post("/books/create", async (c) => {
 });
 
 async function loadBook(c: C): Promise<Book | null> {
-  const id = intParam(c.req.param("id"));
-  return Number.isNaN(id) ? null : first<Book>(c, "SELECT * FROM code_book WHERE id = ?", id);
+  return myBook(c, c.req.param("id"));
 }
 const bookNotFound = (c: C) => errorPage(c, "Page not found", "That code book doesn't exist.");
 
@@ -558,9 +704,10 @@ admin.post("/books/:id/unused/delete", async (c) => {
 export interface ImportSource { id: number; name: string; ballots: number; counting: number }
 
 async function importSources(c: C, poll: Poll): Promise<ImportSource[]> {
+  const [w, a] = ownedBy(c.get("me"), "p.owner_id");
   const polls = await all<Poll & { ballots: number }>(c,
     "SELECT p.*, (SELECT COUNT(*) FROM ballot b WHERE b.poll_id = p.id AND b.voided = 0) AS ballots FROM poll p " +
-    "WHERE p.id != ? AND p.is_open = 0 ORDER BY p.created_at", poll.id);
+    `WHERE p.id != ? AND p.is_open = 0 AND ${w} ORDER BY p.created_at`, poll.id, ...a);
   return polls.filter((p) => p.ballots > 0).map((p) => ({ id: p.id, name: p.name, ballots: p.ballots, counting: stillCounting(p, c.get("now")) }));
 }
 
@@ -581,7 +728,7 @@ admin.post("/polls/:id/import", async (c) => {
   const ties: string[] = [], refused: string[] = [], dropped: string[] = [], short: string[] = [];
   for (const sid of sourceIds) {
     const src = await getPoll(c, sid);
-    if (!src || src.id === poll.id) continue;
+    if (!src || src.id === poll.id || !canManage(c.get("me"), src.owner_id)) continue;
     if (src.is_open || stillCounting(src, c.get("now"))) { refused.push(src.name); continue; }
     const entries = await pollEntries(c, src.id);
     const byId = new Map(entries.map((e) => [e.id, e]));
@@ -833,4 +980,159 @@ admin.post("/brand/reset", async (c) => {
   ]);
   flash(c, "Branding reset to the folder brand.");
   return c.redirect("/admin/brand");
+});
+
+// ── Your account: password and passkeys ──────────────────────────────────────
+export interface PasskeyRow { id: string; name: string; created_at: number; last_used_at: number | null }
+const myPasskeys = (c: C, accountId: number) =>
+  all<PasskeyRow>(c, "SELECT id, name, created_at, last_used_at FROM passkey WHERE account_id = ? ORDER BY created_at", accountId);
+const MAX_PASSKEYS = 10;
+
+admin.get("/account", async (c) => {
+  const me = c.get("me");
+  return AdminAccount(c, me, await myPasskeys(c, me.id), rpId(c));
+});
+
+admin.post("/account/password", async (c) => {
+  const me = c.get("me");
+  if (!me.id) { flash(c, "The main admin password is ADMIN_PASSWORD, set in Cloudflare. Change it there.", "error"); return c.redirect("/admin/account"); }
+  const a = (await getAccount(c, me.id))!;
+  const f = c.get("form");
+  const cur = f.current ?? "";
+  const okCur = (await checkPassword(cur, a.pass_hash)) || (!!a.must_change && (await checkPassword(tidyPasscode(cur), a.pass_hash)));
+  if (!okCur) {
+    await noteWrongAccount(c, a.id);
+    flash(c, a.must_change ? "That isn't the passcode the admin gave you." : "Your current password is wrong.", "error");
+    return c.redirect("/admin/account");
+  }
+  const pw = f.password ?? "";
+  const problem = passwordProblem(pw, a) ?? (pw !== (f.confirm ?? "") ? "The two new passwords don't match." : null) ?? (pw === cur ? "Pick a new password, not the one you have." : null);
+  if (problem) { flash(c, problem, "error"); return c.redirect("/admin/account"); }
+  // A new password ends every other session; this one carries on with the new epoch.
+  const epoch = newEpoch();
+  await run(c, "UPDATE account SET pass_hash = ?, must_change = 0, epoch = ? WHERE id = ?", await hashPassword(pw), epoch, a.id);
+  touch(c).uep = epoch;
+  flash(c, a.must_change ? "Password set. You can add a passkey below so you can sign in without typing it." : "Password changed. You're signed out everywhere else.");
+  return c.redirect(a.must_change ? "/admin/account" : "/admin");
+});
+
+admin.post("/account/passkeys/options", async (c) => {
+  const me = c.get("me");
+  const have = await all<{ id: string }>(c, "SELECT id FROM passkey WHERE account_id = ?", me.id);
+  if (have.length >= MAX_PASSKEYS) return c.json({ error: `You have ${MAX_PASSKEYS} passkeys. Remove one first.` }, 400);
+  const brand = c.get("brand").config.name;
+  return c.json({
+    challenge: issueChallenge(c, "create"),
+    rp: { id: rpId(c), name: `${brand} admin` },
+    // The user handle is random per account and says nothing about the person.
+    user: { id: (await hmacHex(c.get("secret"), `passkey-user:${me.id}`)).slice(0, 32), name: me.email || "admin", displayName: me.id ? me.name : `${brand} admin` },
+    exclude: have.map((h) => h.id),
+    timeout: CHALLENGE_MS,
+  });
+});
+
+admin.post("/account/passkeys/add", async (c) => {
+  const me = c.get("me");
+  const f = c.get("form");
+  const x = takeChallenge(c, "create");
+  if (!x) return c.json({ error: "That took too long. Try again." }, 400);
+  if ((await count(c, "SELECT COUNT(*) AS n FROM passkey WHERE account_id = ?", me.id)) >= MAX_PASSKEYS) return c.json({ error: `You have ${MAX_PASSKEYS} passkeys. Remove one first.` }, 400);
+  const pk = await verifyRegistration(f, x);
+  if (typeof pk === "string") return c.json({ error: `The passkey wasn't saved (${pk}). Try again.` }, 400);
+  if (await first(c, "SELECT 1 FROM passkey WHERE id = ?", pk.id)) return c.json({ error: "That passkey is already saved." }, 400);
+  const name = (f.name ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 60) || "Passkey";
+  await run(c, "INSERT INTO passkey (id, account_id, name, public_key, alg, sign_count, rp_id, created_at) VALUES (?,?,?,?,?,?,?,?)",
+    pk.id, me.id, name, pk.publicKey, pk.alg, pk.signCount, x.rpId, c.get("now"));
+  flash(c, `Passkey "${name}" added. Next time, choose "Sign in with a passkey".`);
+  return c.json({ ok: true });
+});
+
+admin.post("/account/passkeys/:pid/delete", async (c) => {
+  const me = c.get("me");
+  const r = await run(c, "DELETE FROM passkey WHERE id = ? AND account_id = ?", c.req.param("pid"), me.id);
+  flash(c, r.meta.changes ? "Passkey removed. It can't sign in here any more." : "That passkey was already gone.");
+  return c.redirect("/admin/account");
+});
+
+// ── Accounts (admins only) ───────────────────────────────────────────────────
+export interface AccountRow extends Account { passkeys: number; polls: number }
+const accountRows = (c: C) => all<AccountRow>(c,
+  "SELECT a.*, (SELECT COUNT(*) FROM passkey k WHERE k.account_id = a.id) AS passkeys, " +
+  "(SELECT COUNT(*) FROM poll p WHERE p.owner_id = a.id) AS polls FROM account a ORDER BY a.name COLLATE NOCASE, a.id");
+
+/** The page, with a passcode shown once when one was just made. Rendered, not redirected,
+ *  so the passcode is never written into a cookie or a URL. */
+async function accountsPage(c: C, shown?: { name: string; email: string; passcode: string; kind: "new" | "reset" }) {
+  const mainKeys = await count(c, "SELECT COUNT(*) AS n FROM passkey WHERE account_id = 0");
+  c.header("Cache-Control", "no-store");
+  return AdminAccounts(c, await accountRows(c), mainKeys, shown);
+}
+
+admin.get("/accounts", (c) => accountsPage(c));
+
+admin.post("/accounts/create", async (c) => {
+  const f = c.get("form");
+  const name = (f.name ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 100);
+  const email = cleanEmail(f.email ?? "");
+  const role = f.role === "admin" ? "admin" : "faculty";
+  if (!name) { flash(c, "Give the account a name.", "error"); return c.redirect("/admin/accounts"); }
+  if (!emailOk(email)) { flash(c, "That email doesn't look right.", "error"); return c.redirect("/admin/accounts"); }
+  if (await accountByEmail(c, email)) { flash(c, `There is already an account for ${email}.`, "error"); return c.redirect("/admin/accounts"); }
+  const passcode = newPasscode();
+  await run(c, "INSERT INTO account (name, email, role, pass_hash, must_change, epoch, created_at) VALUES (?,?,?,?,1,?,?)",
+    name, email, role, await hashPassword(passcode), newEpoch(), c.get("now"));
+  return accountsPage(c, { name, email, passcode, kind: "new" });
+});
+
+async function loadAccount(c: C): Promise<Account | null> {
+  const id = intParam(c.req.param("aid"));
+  return Number.isNaN(id) ? null : getAccount(c, id);
+}
+const noAccount = (c: C) => errorPage(c, "Page not found", "That account doesn't exist any more.");
+
+/** New passcode, signed out everywhere, and the passkeys too if asked. */
+admin.post("/accounts/:aid/reset", async (c) => {
+  const a = await loadAccount(c);
+  if (!a) return noAccount(c);
+  if (a.id === c.get("me").id) { flash(c, "To change your own password, use Your account.", "error"); return c.redirect("/admin/accounts"); }
+  const passcode = newPasscode();
+  const stmts = [db(c).prepare("UPDATE account SET pass_hash = ?, must_change = 1, epoch = ? WHERE id = ?").bind(await hashPassword(passcode), newEpoch(), a.id),
+    db(c).prepare("DELETE FROM hit WHERE bucket = ?").bind(`loginAccount:${a.id}`)];
+  if (c.get("form").passkeys === "1") stmts.push(db(c).prepare("DELETE FROM passkey WHERE account_id = ?").bind(a.id));
+  await db(c).batch(stmts);
+  return accountsPage(c, { name: a.name, email: a.email, passcode, kind: "reset" });
+});
+
+admin.post("/accounts/:aid/disable", async (c) => {
+  const a = await loadAccount(c);
+  if (!a) return noAccount(c);
+  if (a.id === c.get("me").id) { flash(c, "You can't turn off your own account.", "error"); return c.redirect("/admin/accounts"); }
+  await run(c, "UPDATE account SET disabled = ?, epoch = ? WHERE id = ?", a.disabled ? 0 : 1, newEpoch(), a.id);
+  flash(c, a.disabled ? `${a.name} can sign in again.` : `${a.name} is signed out and can't sign in until you turn the account back on. Their polls keep working.`);
+  return c.redirect("/admin/accounts");
+});
+
+admin.post("/accounts/:aid/role", async (c) => {
+  const a = await loadAccount(c);
+  if (!a) return noAccount(c);
+  if (a.id === c.get("me").id) { flash(c, "You can't change your own role.", "error"); return c.redirect("/admin/accounts"); }
+  const role = c.get("form").role === "admin" ? "admin" : "faculty";
+  await run(c, "UPDATE account SET role = ? WHERE id = ?", role, a.id);
+  flash(c, role === "admin" ? `${a.name} is now an admin and sees every poll.` : `${a.name} is now faculty and sees only their own polls.`);
+  return c.redirect("/admin/accounts");
+});
+
+/** Their polls and code books move to the main admin, so no event is lost. */
+admin.post("/accounts/:aid/delete", async (c) => {
+  const a = await loadAccount(c);
+  if (!a) return noAccount(c);
+  if (a.id === c.get("me").id) { flash(c, "You can't delete your own account.", "error"); return c.redirect("/admin/accounts"); }
+  await db(c).batch([
+    db(c).prepare("UPDATE poll SET owner_id = NULL WHERE owner_id = ?").bind(a.id),
+    db(c).prepare("UPDATE code_book SET owner_id = NULL WHERE owner_id = ?").bind(a.id),
+    db(c).prepare("DELETE FROM passkey WHERE account_id = ?").bind(a.id),
+    db(c).prepare("DELETE FROM account WHERE id = ?").bind(a.id),
+  ]);
+  flash(c, `${a.name}'s account is deleted. Their polls and code books now belong to the main admin.`);
+  return c.redirect("/admin/accounts");
 });

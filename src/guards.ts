@@ -13,6 +13,7 @@ import { run, count, type Poll } from "./db";
 export const LIMITS = {
   loginSession: [5, 600],
   loginIp: [100, 600],
+  loginAccount: [10, 600],
   codeSession: [10, 600],
   codeIp: [1000, 600],
 } as const;
@@ -53,8 +54,13 @@ export async function noteWrongLogin(c: C) {
   await hit(c, "loginSession", sessionKey(c));
   await hit(c, "loginIp", clientIp(c));
 }
+/** Wrong passwords for one account, from anywhere. A laptop that has signed in to it before skips this. */
+export async function accountBlocked(c: C, accountId: number) { return blocked(c, "loginAccount", String(accountId)); }
+export async function noteWrongAccount(c: C, accountId: number) { await hit(c, "loginAccount", String(accountId)); }
+
+/** Clears the voters' lockouts (codes and PINs). Login lockouts stay, so a poll page can't undo them. */
 export async function clearLockouts(c: C, pollId: number) {
-  await run(c, "DELETE FROM hit");
+  await run(c, "DELETE FROM hit WHERE bucket NOT LIKE 'login%'");
   await run(c, "UPDATE poll SET wrong_codes = 0 WHERE id = ?", pollId);
 }
 

@@ -80,3 +80,21 @@ label.check input { width: auto; accent-color: var(--accent); }
 .section-jump { display: flex; gap: 0.4rem; flex-wrap: wrap; margin: -1.2rem 0 1rem; }
 .section-jump a { font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); text-decoration: none; padding: 0.3rem 0.6rem; border: 1px solid var(--border); border-radius: var(--pill); }
 .section-jump a:hover { color: var(--accent); border-color: var(--accent); }
+
+/* Accounts and passkeys */
+.or-line { display: flex; align-items: center; gap: 0.75rem; margin: 1rem 0; color: var(--muted); font-size: 0.8rem; }
+.or-line::before, .or-line::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
+.account-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 0.75rem; padding: 0.85rem 0; border-top: 1px solid var(--border); }
+.account-row:first-of-type { border-top: 0; }
+.account-row .info { flex: 1 1 220px; min-width: 0; }
+.account-row .name { font-weight: 700; }
+.account-row .meta { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
+.account-actions { position: relative; flex-shrink: 0; }
+.account-actions summary { list-style: none; cursor: pointer; }
+.account-actions summary::-webkit-details-marker { display: none; }
+.account-menu { display: grid; gap: 0.6rem; margin-top: 0.5rem; padding: 0.75rem; border: 1px solid var(--border); border-radius: min(8px, var(--radius)); background: var(--surface2); min-width: 240px; }
+@media (max-width: 639px) { .account-actions[open] { flex-basis: 100%; } }
+@media (min-width: 640px) { .account-menu { position: absolute; right: 0; z-index: 5; box-shadow: 0 8px 24px rgb(0 0 0 / 0.25); } }
+.account-menu form { margin: 0; }
+.passcode-card { border-color: color-mix(in srgb, var(--success) 55%, var(--border)); }
+.passcode { font-size: 1.35rem; letter-spacing: 0.08em; padding: 0.15rem 0.5rem; user-select: all; }

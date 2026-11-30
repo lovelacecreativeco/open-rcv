@@ -2,6 +2,7 @@
 // messages, CSRF, and the session-signing secret.
 import type { Context, MiddlewareHandler } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
+import type { Me } from "./accounts";
 import { getBrand, type Brand } from "./brand";
 import { applyOverrides, OVERRIDES_KEY, parseOverrides } from "./brand-ui";
 import { randomHex, randomToken, safeEqual, sign, unsign, UUID_RE, uuid } from "./crypto";
@@ -33,12 +34,15 @@ export interface Session {
   adminAt?: number;
   adminFp?: string;
   adminEpoch?: string;
+  uid?: number;          // signed in with an account (0 or missing: the main admin)
+  uep?: string;          // that account's epoch when it signed in
+  wa?: [string, number, "get" | "create"]; // passkey challenge, when made, which ceremony
   flash?: [string, string][];
 }
 
 export type Env = {
   Bindings: Bindings;
-  Variables: { s: Session; dirty: boolean; secret: string; brand: Brand; folderBrand: Brand; now: number; form: Form };
+  Variables: { s: Session; dirty: boolean; secret: string; brand: Brand; folderBrand: Brand; now: number; form: Form; me: Me };
 };
 export type Form = Record<string, string> & { _files?: Record<string, File>; _all?: Record<string, string[]> };
 export type C = Context<Env>;
