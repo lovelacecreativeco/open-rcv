@@ -2,7 +2,8 @@ import { raw } from "hono/html";
 import { categoryStyle } from "../brand";
 import { csrfToken, type C } from "../ctx";
 import { GRACE_SECONDS, localTime, ordinal, type Book, type Code, type Entry, type Poll, type ShownPlacement } from "../db";
-import type { BallotRow, BookSummary, ImportSource, PollSummary } from "../routes/admin";
+import type { AccountRow, BallotRow, BookSummary, ImportSource, PasskeyRow, PollSummary } from "../routes/admin";
+import type { Me } from "../accounts";
 import { page } from "./layout";
 import { RoundsBreakdown } from "./results";
 import { article } from "../brand";
@@ -37,6 +38,7 @@ function Nav({ c, crumbs, children }: { c: C; crumbs: [string, string][]; childr
       </div>
       <div class="nav-actions">
         {children}
+        <a href="/admin/account" class="btn btn-ghost btn-sm" title={c.get("me")?.email || "Main admin"}>{c.get("me")?.id ? "Your account" : "Account"}</a>
         <form method="post" action="/admin/logout" style="display:inline;"><Csrf c={c} /><button class="btn btn-ghost btn-sm">Log out</button></form>
       </div>
     </nav>
@@ -44,18 +46,30 @@ function Nav({ c, crumbs, children }: { c: C; crumbs: [string, string][]; childr
 }
 
 // ── Login and first-run setup ────────────────────────────────────────────────
-export function AdminLogin(c: C, status = 200) {
+export function AdminLogin(c: C, status = 200, email = "") {
   return adminPage(c, "Log in", (
-    <div class="card" style="max-width:380px; margin:0 auto;">
+    <div class="card" style="max-width:400px; margin:0 auto;">
       <h2>Organizer login</h2>
+      <div id="passkey-login" hidden>
+        <button type="button" class="btn btn-primary btn-block" id="passkey-btn" data-csrf={csrfToken(c)}>Sign in with a passkey</button>
+        <p class="muted small" id="passkey-msg" role="status" style="min-height:1.2em; margin:0.5rem 0 0;"></p>
+        <div class="or-line"><span>or use your password</span></div>
+      </div>
       <form method="post" action="/admin/login">
         <Csrf c={c} />
+        <div class="form-group" style="margin-bottom:0.75rem;">
+          <label for="email">Email</label>
+          <input type="email" name="email" id="email" value={email} autocomplete="username webauthn" autocapitalize="off" spellcheck={false} />
+          <p class="muted small" style="margin:0.25rem 0 0;">Leave empty to use the main admin password.</p>
+        </div>
         <div class="form-group" style="margin-bottom:1rem;">
-          <label for="password">Password</label>
+          <label for="password">Password or passcode</label>
           <input type="password" name="password" id="password" autofocus required autocomplete="current-password" />
         </div>
         <button type="submit" class="btn btn-primary btn-block">Log in</button>
       </form>
+      <p class="muted small" style="margin:1rem 0 0;">Locked out? Ask the admin to reset your login.</p>
+      <script src="/passkey.js" defer></script>
     </div>
   ), { status });
 }
@@ -82,7 +96,7 @@ export function AdminHome(c: C, polls: PollSummary[], books: Book[]) {
   const W = c.get("brand").config.words;
   return adminPage(c, "Polls", (
     <>
-      <Nav c={c} crumbs={[["", "Admin"]]}><a href="/admin/books" class="btn btn-ghost btn-sm">Code books</a><a href="/admin/brand" class="btn btn-ghost btn-sm">Branding</a></Nav>
+      <Nav c={c} crumbs={[["", "Admin"]]}><a href="/admin/books" class="btn btn-ghost btn-sm">Code books</a>{c.get("me").role === "admin" ? <><a href="/admin/accounts" class="btn btn-ghost btn-sm">Accounts</a><a href="/admin/brand" class="btn btn-ghost btn-sm">Branding</a></> : null}</Nav>
       {c.get("brand").missing && c.get("brand").missing === c.env.BRAND ? (
         <div class="warn-box">BRAND is set to "{c.get("brand").missing}" in wrangler.jsonc, but there is no folder brands/{c.get("brand").missing}/ with a brand.json, so the default look is showing. Check that the spelling matches the folder name exactly (lower case), then deploy again.</div>
       ) : null}
@@ -132,12 +146,12 @@ export function AdminHome(c: C, polls: PollSummary[], books: Book[]) {
         {raw(`<script>(function(){const r=document.getElementById('book-row');const f=()=>{r.style.display=document.querySelector('input[name="require_code"][value="1"]').checked?'':'none'};document.querySelectorAll('input[name="require_code"]').forEach(x=>x.addEventListener('change',f));f();})()</script>`)}
       </div>
       <div class="card">
-        <div class="section-label">All polls ({polls.length})</div>
+        <div class="section-label">{c.get("me").role === "admin" ? "All polls" : "Your polls"} ({polls.length})</div>
         {polls.length ? polls.map((p) => (
           <a href={`/admin/polls/${p.id}`} class="poll-card">
             <div class="info">
               <div class="name">{p.name}</div>
-              <div class="meta">{s(p.entries, W.entry, W.entries)} · {s(p.ballots, "ballot")} · created {localTime(c, p.created_at, { month: "short", day: "numeric", year: "numeric" })}</div>
+              <div class="meta">{s(p.entries, W.entry, W.entries)} · {s(p.ballots, "ballot")} · created {localTime(c, p.created_at, { month: "short", day: "numeric", year: "numeric" })}{c.get("me").role === "admin" && p.owner_name ? ` · ${p.owner_name}` : ""}</div>
             </div>
             <div class="badges">
               <span class="badge badge-neutral">{p.require_code ? "Ballot codes" : "No codes"}</span>
@@ -1020,6 +1034,143 @@ export function AdminBrand(c: C, o: BrandOverrides) {
 .brand-color input{width:44px;height:44px;padding:2px;border:1px solid var(--border);border-radius:8px;background:var(--surface2);flex-shrink:0;cursor:pointer}
 .brand-save{display:flex;gap:.75rem;flex-wrap:wrap;position:sticky;bottom:0;z-index:2}`)}</style>
       {raw(`<script>document.querySelectorAll('#brand-form input[type=color]').forEach(function(i){i.addEventListener('input',function(){document.documentElement.style.setProperty(i.dataset.var,i.value)})})</script>`)}
+    </>
+  ));
+}
+
+// ── Your account ─────────────────────────────────────────────────────────────
+const when = (c: C, ms: number | null) => (ms ? localTime(c, ms, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "never");
+
+export function AdminAccount(c: C, me: Me, keys: PasskeyRow[], rp: string) {
+  return adminPage(c, "Your account", (
+    <>
+      <Nav c={c} crumbs={[["/admin", "Admin"], ["", "Your account"]]} />
+      {me.mustChange ? (
+        <div class="warn-box"><strong>Pick your own password first.</strong> The admin gave you a one-time passcode. Type it below as the current password, then choose a new one only you know. Admin opens once that's done.</div>
+      ) : null}
+      <div class="card">
+        <div class="section-label">Signed in as</div>
+        <p style="margin:0;"><strong>{me.id ? me.name : "Main admin"}</strong>{me.email ? <span class="muted"> · {me.email}</span> : null} <span class="badge badge-neutral">{me.role === "admin" ? "Admin: sees every poll" : "Faculty: sees your own polls"}</span></p>
+      </div>
+      {!me.mustChange ? (
+        <div class="card">
+          <div class="section-label">Passkeys ({keys.length})</div>
+          <p class="muted small">Sign in with Face ID, Touch ID, Windows Hello, your phone or a security key, with nothing to type. A passkey works only on <code>{rp}</code>, so if this site moves to a new address, add your passkeys again there.</p>
+          {keys.length ? (
+            <div class="table-wrap"><table class="ballot-table">
+              <thead><tr><th>Name</th><th>Added</th><th>Last used</th><th></th></tr></thead>
+              <tbody>{keys.map((k) => (
+                <tr><td>{k.name}</td><td>{when(c, k.created_at)}</td><td>{when(c, k.last_used_at)}</td>
+                  <td><form method="post" action={`/admin/account/passkeys/${encodeURIComponent(k.id)}/delete`} data-confirm={`Remove the passkey "${k.name}"? It won't sign in here any more.`}><Csrf c={c} /><button class="btn btn-ghost btn-sm">Remove</button></form></td></tr>
+              ))}</tbody>
+            </table></div>
+          ) : null}
+          <div id="passkey-add" hidden style="margin-top:0.75rem;">
+            <div class="form-row" style="align-items:flex-end;">
+              <div class="form-group" style="max-width:260px;"><label for="passkey-name">Name it</label>
+                <input type="text" id="passkey-name" maxlength={60} placeholder="e.g. Office laptop" /></div>
+              <button type="button" class="btn btn-primary" id="passkey-add-btn" data-csrf={csrfToken(c)}>Add a passkey</button>
+            </div>
+            <p class="muted small" id="passkey-msg" role="status" style="min-height:1.2em;"></p>
+          </div>
+          <p class="muted small" id="passkey-none">This browser can't make passkeys. Try a current Chrome, Safari, Edge or Firefox.</p>
+          <script src="/passkey.js" defer></script>
+        </div>
+      ) : null}
+      {me.id ? (
+        <div class="card">
+          <div class="section-label">{me.mustChange ? "Choose your password" : "Change password"}</div>
+          <form method="post" action="/admin/account/password" style="max-width:420px;">
+            <Csrf c={c} />
+            <input type="text" name="username" value={me.email} autocomplete="username" hidden />
+            <div class="form-group"><label for="current">{me.mustChange ? "Passcode from the admin" : "Current password"}</label>
+              <input type="password" name="current" id="current" required autocomplete="current-password" autofocus={me.mustChange} /></div>
+            <div class="form-group"><label for="password">New password (at least 10 characters)</label>
+              <input type="password" name="password" id="password" required minlength={10} maxlength={200} autocomplete="new-password" /></div>
+            <div class="form-group" style="margin-bottom:1rem;"><label for="confirm">New password again</label>
+              <input type="password" name="confirm" id="confirm" required minlength={10} maxlength={200} autocomplete="new-password" /></div>
+            <button class="btn btn-primary">{me.mustChange ? "Set my password" : "Change password"}</button>
+            {!me.mustChange ? <p class="muted small" style="margin:0.5rem 0 0;">Changing it signs you out on every other device.</p> : null}
+          </form>
+        </div>
+      ) : (
+        <div class="card">
+          <div class="section-label">Password</div>
+          <p class="muted small" style="margin:0;">The main admin password is <code>ADMIN_PASSWORD</code>, a secret set in Cloudflare. Change it there (Workers &amp; Pages → this Worker → Settings → Variables and Secrets). It always works, so keep it somewhere safe even if you use a passkey.</p>
+        </div>
+      )}
+    </>
+  ));
+}
+
+// ── Accounts ─────────────────────────────────────────────────────────────────
+export function AdminAccounts(c: C, rows: AccountRow[], mainKeys: number, shown?: { name: string; email: string; passcode: string; kind: "new" | "reset" }) {
+  const me = c.get("me");
+  const loginUrl = `${new URL(c.req.url).origin}/admin/login`;
+  return adminPage(c, "Accounts", (
+    <>
+      <Nav c={c} crumbs={[["/admin", "Admin"], ["", "Accounts"]]} />
+      {shown ? (
+        <div class="card passcode-card" role="alert">
+          <div class="section-label">{shown.kind === "new" ? "Account made" : "Login reset"}: give this to {shown.name}</div>
+          <p style="margin:0 0 0.5rem;">Sign in at <code>{loginUrl}</code> with</p>
+          <p style="margin:0 0 0.25rem;">Email: <strong>{shown.email}</strong></p>
+          <p style="margin:0 0 0.75rem;">Passcode: <code class="passcode">{shown.passcode}</code></p>
+          <p class="muted small" style="margin:0;">It works once: {shown.name} must pick their own password when they sign in. This is the only time it shows. If it's lost, reset the login again.{shown.kind === "reset" ? " They are signed out everywhere." : ""}</p>
+        </div>
+      ) : null}
+      <div class="card">
+        <div class="section-label">Add an account</div>
+        <p class="muted small">Faculty see and run only the polls and code books they make. Admins see everything, and can change branding and accounts. You get a one-time passcode to hand over.</p>
+        <form method="post" action="/admin/accounts/create">
+          <Csrf c={c} />
+          <div class="form-row">
+            <div class="form-group" style="flex:2;"><label for="name">Name</label><input type="text" name="name" id="name" required maxlength={100} placeholder="Prof. Garcia" autocomplete="off" /></div>
+            <div class="form-group" style="flex:2;"><label for="email">Email</label><input type="email" name="email" id="email" required maxlength={200} placeholder="garcia@school.edu" autocomplete="off" /></div>
+            <div class="form-group" style="max-width:160px;"><label for="role">Role</label>
+              <select name="role" id="role"><option value="faculty" selected>Faculty</option><option value="admin">Admin</option></select></div>
+          </div>
+          <button class="btn btn-primary">Add account</button>
+        </form>
+      </div>
+      <div class="card">
+        <div class="section-label">Accounts ({rows.length + 1})</div>
+        <div class="account-row">
+          <div class="info"><div class="name">Main admin</div>
+            <div class="meta">ADMIN_PASSWORD · {s(mainKeys, "passkey")}{me.id === 0 ? " · you" : ""} · sees every poll</div></div>
+        </div>
+        {rows.map((a) => (
+          <div class="account-row">
+            <div class="info">
+              <div class="name">{a.name} {a.disabled ? <span class="badge badge-closed">Off</span> : a.must_change ? <span class="badge badge-neutral">Passcode not used yet</span> : null} {a.role === "admin" ? <span class="badge badge-accent">Admin</span> : null}</div>
+              <div class="meta">{a.email} · {s(a.polls, "poll")} · {s(a.passkeys, "passkey")} · last sign-in {when(c, a.last_login_at)}{a.id === me.id ? " · you" : ""}</div>
+            </div>
+            {a.id !== me.id ? (
+              <details class="account-actions">
+                <summary class="btn btn-ghost btn-sm">Manage</summary>
+                <div class="account-menu">
+                  <form method="post" action={`/admin/accounts/${a.id}/reset`} data-confirm={`Reset ${a.name}'s login? Their password stops working and they are signed out everywhere.`}>
+                    <Csrf c={c} />
+                    <label class="check"><input type="checkbox" name="passkeys" value="1" />Also remove their passkeys ({a.passkeys})</label>
+                    <button class="btn btn-ghost btn-sm">Reset login: new passcode</button>
+                  </form>
+                  <form method="post" action={`/admin/accounts/${a.id}/role`}>
+                    <Csrf c={c} /><input type="hidden" name="role" value={a.role === "admin" ? "faculty" : "admin"} />
+                    <button class="btn btn-ghost btn-sm">{a.role === "admin" ? "Make faculty (own polls only)" : "Make admin (every poll)"}</button>
+                  </form>
+                  <form method="post" action={`/admin/accounts/${a.id}/disable`} data-confirm={a.disabled ? "" : `Turn off ${a.name}'s account? They are signed out now. Their polls keep working.`}>
+                    <Csrf c={c} /><button class="btn btn-ghost btn-sm">{a.disabled ? "Turn back on" : "Turn off"}</button>
+                  </form>
+                  <form method="post" action={`/admin/accounts/${a.id}/delete`} data-confirm={`Delete ${a.name}'s account? Their ${s(a.polls, "poll")} and code books move to the main admin.`}>
+                    <Csrf c={c} /><button class="btn btn-danger-quiet btn-sm">Delete account</button>
+                  </form>
+                </div>
+              </details>
+            ) : <a class="btn btn-ghost btn-sm" href="/admin/account">Your account</a>}
+          </div>
+        ))}
+        {!rows.length ? <p class="muted small" style="margin:0.75rem 0 0;">No faculty accounts yet. Add one above.</p> : null}
+      </div>
     </>
   ));
 }

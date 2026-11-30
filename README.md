@@ -83,13 +83,40 @@ npm run deploy
 
 | Setting | Where | What it does |
 |---|---|---|
-| `ADMIN_PASSWORD` | secret (dashboard: Worker → **Settings → Variables and Secrets**) | The organizer login. Until it's set, `/admin` explains how to set it. |
+| `ADMIN_PASSWORD` | secret (dashboard: Worker → **Settings → Variables and Secrets**) | The main admin login, and the emergency key that always works. Until it's set, `/admin` explains how to set it. Faculty get their own logins, see [Accounts and passkeys](#accounts-and-passkeys). |
 | `PUBLIC_URL` | `wrangler.jsonc` vars | The address slips and the projector QR point to, for example `https://vote.example.edu`. Blank means the address you opened admin at. |
 | Time zone | admin **Branding** page, or `timeZone` in `brand.json` | Times on receipts and admin pages. |
 | `OPEN_NETWORK_LIMIT` | `wrangler.jsonc` vars | Optional cap on ballots per network per minute in Open mode. Off (`"0"`) by default. See [What it can't stop](#what-it-cant-stop). |
 | `SECRET_KEY` | secret, optional | Signs cookies. When it isn't set, the app makes one on first run and keeps it in D1. |
 
 Want your own domain? In the Cloudflare dashboard open the Worker, then **Settings → Domains & Routes**, then set `PUBLIC_URL` to match.
+
+## Accounts and passkeys
+
+The main admin signs in with `ADMIN_PASSWORD`. Everyone else gets their own login.
+
+1. As admin, open **Accounts** and add a person with their name and email. Pick **Faculty** or **Admin**.
+2. The page shows a one-time passcode, like `K7QM-4XHP-R2TW`. It shows only once. Give it to them with the login address.
+3. They sign in with their email and the passcode, and must pick their own password before anything else opens.
+4. On **Your account** they can add passkeys (Face ID, Touch ID, Windows Hello, a phone or a security key). After that, **Sign in with a passkey** needs no email or password.
+
+What each role sees:
+
+| | Faculty | Admin |
+|---|---|---|
+| Polls and code books | only the ones they made | all of them, with who made each |
+| Branding and Accounts | no | yes |
+
+**Locked out?** On **Accounts**, open **Manage** and choose **Reset login**. It makes a new passcode and signs the person out on every device. Tick the box to remove their passkeys too, for a lost phone. **Turn off** stops someone signing in without touching their polls. **Delete** moves their polls and code books to the main admin.
+
+The main admin can add passkeys from **Account** too. `ADMIN_PASSWORD` keeps working either way, so keep it somewhere safe.
+
+Good to know:
+
+- **Passkeys belong to one web address.** A passkey made on `rcv.example.workers.dev` won't work on `vote.example.edu`. Set up your final domain before people add passkeys, or they'll add them again after the move.
+- Ten wrong passwords for one account lock it for 10 minutes, except on a laptop that has signed in to that account before. A reset clears the lock.
+- Logging out, or changing a password, signs that person out everywhere. It doesn't touch anyone else.
+- Polls made before accounts existed belong to the main admin.
 
 ## Change the look
 
@@ -173,7 +200,7 @@ Cloudflare's free plan allows 100,000 Worker requests a day and 10 ms of CPU tim
 | QR codes | `public/vendor/qrcode.js` (qrcode-generator, MIT), bundled with the app, so no CDN calls |
 | Tests | vitest with the Workers runtime and a local D1 |
 
-Where things are: `src/routes/voter.tsx` (voting), `src/routes/admin.tsx` (organizer), `src/brand.ts` and `src/brand-ui.ts` (brand folders and the Branding page), `src/guards.ts` (codes, PIN, scan, rate limits), `src/views/` (pages), `public/` (CSS and browser scripts).
+Where things are: `src/routes/voter.tsx` (voting), `src/routes/admin.tsx` (organizer), `src/brand.ts` and `src/brand-ui.ts` (brand folders and the Branding page), `src/guards.ts` (codes, PIN, scan, rate limits), `src/accounts.ts` and `src/webauthn.ts` (logins, who sees what, passkeys checked with WebCrypto and no library), `src/views/` (pages), `public/` (CSS and browser scripts).
 
 ## License
 
