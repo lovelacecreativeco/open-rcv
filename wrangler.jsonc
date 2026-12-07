@@ -14,18 +14,18 @@
     }
   ],
   "rules": [{ "type": "Text", "globs": ["**/*.svg", "**/*.css"], "fallthrough": true }],
+  // Settings that differ per site (BRAND, PUBLIC_URL, ACCESS_TEAM_DOMAIN, ACCESS_AUD, SUPER_ADMINS) are set on
+  // the Worker in the Cloudflare dashboard (Settings → Variables and Secrets), not here. keep_vars stops a deploy
+  // from wiping them, so a copy that deploys from this repo keeps its own brand and sign-in. See the README.
+  "keep_vars": true,
   "vars": {
-    // Which folder in brands/ dresses the app. "open" is the neutral default, "lacc" is LACC Cinema & Television.
-    "BRAND": "open",
     // "1" lets ?brand=<name> switch the look per browser on the live site. Always on at localhost.
     "BRAND_PREVIEW": "0",
     // Fallback time zone, used only when the brand.json has no "timeZone".
     "DISPLAY_TZ": "America/Los_Angeles",
     // Open mode: at most this many ballots a minute from one network in one poll. "0" (the default) = no cap.
     // A whole room on one WiFi shares a network, so only set this for a poll on the open internet, e.g. "120".
-    "OPEN_NETWORK_LIMIT": "0",
-    // Optional. The address voters' phones use, e.g. https://vote.example.edu. Blank = the address admin is opened at.
-    "PUBLIC_URL": ""
+    "OPEN_NETWORK_LIMIT": "0"
   },
   "observability": { "enabled": true }
 }

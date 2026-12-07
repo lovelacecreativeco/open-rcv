@@ -17,6 +17,9 @@ export interface Bindings {
   PUBLIC_URL?: string;
   ADMIN_PASSWORD?: string;
   SECRET_KEY?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
+  SUPER_ADMINS?: string;
 }
 
 export interface Receipt { code: string; at: number; picks: number[] }

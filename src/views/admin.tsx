@@ -50,6 +50,13 @@ export function AdminLogin(c: C, status = 200, email = "") {
   return adminPage(c, "Log in", (
     <div class="card" style="max-width:400px; margin:0 auto;">
       <h2>Organizer login</h2>
+      {c.env.ACCESS_TEAM_DOMAIN && c.env.ACCESS_AUD ? (
+        <>
+          <a href="/admin" class="btn btn-primary btn-block">Sign in with your school account</a>
+          <p class="muted small" style="margin:0.5rem 0 0;">If this page keeps coming back, ask the admin to add your email to the sign-in list.</p>
+          <div class="or-line"><span>or</span></div>
+        </>
+      ) : null}
       <div id="passkey-login" hidden>
         <button type="button" class="btn btn-primary btn-block" id="passkey-btn" data-csrf={csrfToken(c)}>Sign in with a passkey</button>
         <p class="muted small" id="passkey-msg" role="status" style="min-height:1.2em; margin:0.5rem 0 0;"></p>
@@ -98,7 +105,7 @@ export function AdminHome(c: C, polls: PollSummary[], books: Book[]) {
     <>
       <Nav c={c} crumbs={[["", "Admin"]]}><a href="/admin/books" class="btn btn-ghost btn-sm">Code books</a>{c.get("me").role === "admin" ? <><a href="/admin/accounts" class="btn btn-ghost btn-sm">Accounts</a><a href="/admin/brand" class="btn btn-ghost btn-sm">Branding</a></> : null}</Nav>
       {c.get("brand").missing && c.get("brand").missing === c.env.BRAND ? (
-        <div class="warn-box">BRAND is set to "{c.get("brand").missing}" in wrangler.jsonc, but there is no folder brands/{c.get("brand").missing}/ with a brand.json, so the default look is showing. Check that the spelling matches the folder name exactly (lower case), then deploy again.</div>
+        <div class="warn-box">The Worker's BRAND variable is "{c.get("brand").missing}", but there is no folder brands/{c.get("brand").missing}/ with a brand.json, so the default look is showing. Check that the spelling matches the folder name exactly (lower case), then deploy again.</div>
       ) : null}
       <div class="card">
         <div class="section-label">Create a poll</div>

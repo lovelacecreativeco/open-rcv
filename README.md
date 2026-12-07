@@ -84,10 +84,14 @@ npm run deploy
 | Setting | Where | What it does |
 |---|---|---|
 | `ADMIN_PASSWORD` | secret (dashboard: Worker → **Settings → Variables and Secrets**) | The main admin login, and the emergency key that always works. Until it's set, `/admin` explains how to set it. Faculty get their own logins, see [Accounts and passkeys](#accounts-and-passkeys). |
-| `PUBLIC_URL` | `wrangler.jsonc` vars | The address slips and the projector QR point to, for example `https://vote.example.edu`. Blank means the address you opened admin at. |
+| `BRAND` | variable (dashboard: Worker → **Settings → Variables and Secrets**) | Which folder in `brands/` dresses the site, for example `lacc`. Blank means `open`. |
+| `PUBLIC_URL` | variable (dashboard) | The address slips and the projector QR point to, for example `https://vote.example.edu`. Blank means the address you opened admin at. |
+| `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `SUPER_ADMINS` | variables (dashboard), optional | Sign-in through Cloudflare Access, with no passwords to hand out. See [Sign in with Cloudflare Access](#sign-in-with-cloudflare-access). |
 | Time zone | admin **Branding** page, or `timeZone` in `brand.json` | Times on receipts and admin pages. |
 | `OPEN_NETWORK_LIMIT` | `wrangler.jsonc` vars | Optional cap on ballots per network per minute in Open mode. Off (`"0"`) by default. See [What it can't stop](#what-it-cant-stop). |
 | `SECRET_KEY` | secret, optional | Signs cookies. When it isn't set, the app makes one on first run and keeps it in D1. |
+
+Set the dashboard variables as type **Text**, not in `wrangler.jsonc`. `wrangler.jsonc` has `"keep_vars": true`, so a deploy (from `npm run deploy` or from a push) keeps them. That way your copy can deploy straight from this repo, or from your own copy of it, and still keep its own brand, address and sign-in.
 
 Want your own domain? In the Cloudflare dashboard open the Worker, then **Settings → Domains & Routes**, then set `PUBLIC_URL` to match.
 
@@ -118,6 +122,37 @@ Good to know:
 - Logging out, or changing a password, signs that person out everywhere. It doesn't touch anyone else.
 - Polls made before accounts existed belong to the main admin.
 
+## Sign in with Cloudflare Access
+
+Instead of handing out passcodes, you can let organizers sign in with an account they already have: a school Google or Microsoft account, or a one-time code sent to their email. Cloudflare Access runs the sign-in in front of `/admin`, so you never send anyone a password. It's part of Cloudflare Zero Trust, which is free for up to 50 users.
+
+When it's on:
+
+- A person who gets through Access is signed in to the account with their email. The first time they sign in, the account is made for them as **Faculty**. Emails in `SUPER_ADMINS` are made, or raised to, **Admin**.
+- Everything in [Accounts and passkeys](#accounts-and-passkeys) still applies. Faculty see only their own polls, and admins can change roles, **Turn off** someone or delete an account. A turned-off account stays out even if Access lets the person through.
+- You can still add people on **Accounts** first, for example to set their name or make them an admin. With Access they don't need the passcode: they just sign in.
+- Voters don't sign in. Access covers `/admin` only.
+- `ADMIN_PASSWORD` is optional with Access on. If it's set, it still works as the emergency key.
+
+### Turn it on
+
+You need the site on your own domain, for example `vote.example.edu`. Don't put Access on the whole `workers.dev` address: voters would have to sign in too. Turn the `workers.dev` address off under **Settings → Domains & Routes**.
+
+1. **Open Zero Trust.** In the Cloudflare dashboard open **Zero Trust**. The first time, pick a team name and the Free plan. Your team domain is `<team-name>.cloudflareaccess.com`.
+2. **Choose how people sign in.** Under **Settings → Authentication**, **One-time PIN** (a code by email) is on already. To use school accounts, add Google Workspace or Microsoft Entra ID there.
+3. **Add the application.** Go to **Access → Applications → Add an application → Self-hosted and private → Public DNS**. Add two public hostnames: your domain with path `admin`, and your domain with path `admin/*`. A session duration of a day or a week is a good fit: someone you remove keeps access until their session ends.
+4. **Say who may sign in.** Add a policy with action **Allow**. Include their **Emails**, **Emails ending in** your school's domain, or an Access list you keep under **Reusable components → Lists**. Use **Test policies** to check one professor gets in.
+5. **Copy the audience tag** (**Application Audience (AUD) Tag**) from the application's settings.
+6. **Tell the app.** On the Worker, under **Settings → Variables and Secrets**, add three variables of type Text:
+   - `ACCESS_TEAM_DOMAIN`: for example `your-team.cloudflareaccess.com`
+   - `ACCESS_AUD`: the tag you copied
+   - `SUPER_ADMINS`: the admins' emails, separated by commas
+7. **Check it.** Open `/admin` in a private window. Cloudflare asks you to sign in, then the app opens with your account.
+
+### How it stays safe
+
+The Worker checks each sign-in itself, not just Cloudflare's sign-in page. Access sends a signed token with every request. The app checks its signature against your team's public keys, plus its audience tag, issuer and expiry. Without a valid token, `/admin` falls back to the normal login, so a missing Access policy, or the `workers.dev` address, never lets someone in as another person. The public keys are fetched from your team domain about once an hour. That's the only call the Worker makes to another server.
+
 ## Change the look
 
 There are two ways. Most people only need the first.
@@ -145,7 +180,7 @@ Use a brand folder when you want your look kept in git, want CSS the Branding pa
 2. Edit `brands/yourname/brand.json`. **[brands/README.md](brands/README.md) explains every key and exactly what each color paints.**
 3. Replace `brands/yourname/logo.svg` with your mark.
 4. Optional: add CSS to `brands/yourname/theme.css`. It loads after the shared styles.
-5. Set `"BRAND": "yourname"` in `wrangler.jsonc`, check it with `npm run dev`, then push or run `npm run deploy`.
+5. Check it with `npm run dev` and `?brand=yourname`, then push or run `npm run deploy`. Then set the Worker's `BRAND` variable to `yourname` in the dashboard (see [Settings after it's live](#settings-after-its-live)).
 
 New folders are picked up on their own. On your own computer, add `?brand=yourname` to any page to compare brands without changing anything.
 
@@ -156,7 +191,7 @@ If you use both, the Branding page wins for any setting you changed there.
 ### Brands that ship
 
 - **`open`:** the neutral default. Ballot-paper colors and system fonts, with nothing to load.
-- **`lacc`:** LACC Cinema & Television in the lacccinematv.com look. Set `"BRAND": "lacc"` to use it. It doubles as an example of a dark, condensed, uppercase brand with category colors.
+- **`lacc`:** LACC Cinema & Television in the lacccinematv.com look. Set the Worker's `BRAND` variable to `lacc` to use it. It doubles as an example of a dark, condensed, uppercase brand with category colors.
 
 ## Keep your copy up to date
 
@@ -200,7 +235,7 @@ Cloudflare's free plan allows 100,000 Worker requests a day and 10 ms of CPU tim
 | QR codes | `public/vendor/qrcode.js` (qrcode-generator, MIT), bundled with the app, so no CDN calls |
 | Tests | vitest with the Workers runtime and a local D1 |
 
-Where things are: `src/routes/voter.tsx` (voting), `src/routes/admin.tsx` (organizer), `src/brand.ts` and `src/brand-ui.ts` (brand folders and the Branding page), `src/guards.ts` (codes, PIN, scan, rate limits), `src/accounts.ts` and `src/webauthn.ts` (logins, who sees what, passkeys checked with WebCrypto and no library), `src/views/` (pages), `public/` (CSS and browser scripts).
+Where things are: `src/routes/voter.tsx` (voting), `src/routes/admin.tsx` (organizer), `src/brand.ts` and `src/brand-ui.ts` (brand folders and the Branding page), `src/guards.ts` (codes, PIN, scan, rate limits), `src/accounts.ts` and `src/webauthn.ts` (logins, who sees what, passkeys checked with WebCrypto and no library), `src/access.ts` (Cloudflare Access sign-in), `src/views/` (pages), `public/` (CSS and browser scripts).
 
 ## License
 

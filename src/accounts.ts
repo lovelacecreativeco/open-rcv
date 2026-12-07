@@ -13,7 +13,7 @@ export interface Account {
 }
 
 /** Who is signed in to /admin. id 0 is the main admin (ADMIN_PASSWORD), who has no account row. */
-export interface Me { id: number; role: Role; name: string; email: string; mustChange: boolean }
+export interface Me { id: number; role: Role; name: string; email: string; mustChange: boolean; viaAccess?: boolean }
 
 export const MAIN_ADMIN: Me = { id: 0, role: "admin", name: "Main admin", email: "", mustChange: false };
 
