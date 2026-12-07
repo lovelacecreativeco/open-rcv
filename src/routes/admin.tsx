@@ -18,6 +18,7 @@ import {
   accountByEmail, burnHash, canManage, checkPassword, cleanEmail, emailOk, getAccount, hashPassword, MAIN_ADMIN, meOf, newEpoch,
   newPasscode, ownedBy, ownerFor, passwordProblem, tidyPasscode, type Account, type Me,
 } from "../accounts";
+import { accessConfigured, accessEmail, superAdmins } from "../access";
 import { CHALLENGE_MS, newChallenge, verifyAssertion, verifyRegistration, type Expect, type StoredPasskey } from "../webauthn";
 import { AdminAccount, AdminAccounts, AdminBook, AdminBooks, AdminBrand, AdminHome, AdminLogin, AdminPoll, AdminSetup, PrintSlips, VotingScreen } from "../views/admin";
 import { errorPage } from "../views/layout";
@@ -45,8 +46,33 @@ async function adminEpoch(c: C): Promise<string> {
 const bumpAdminEpoch = (c: C) =>
   run(c, "INSERT INTO settings (key, value) VALUES ('admin_epoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", randomHex(8));
 
-/** Who is signed in, or null. Sets c.get("me"). */
+/** A Cloudflare Access sign-in, as an account. The Access policy decides who gets this far, so a
+ *  first sign-in makes the account: faculty, or admin for an email in SUPER_ADMINS. No passcode or
+ *  password is involved; the account's password stays unusable until someone sets one. */
+async function accessMe(c: C): Promise<Me | null | "off"> {
+  const email = await accessEmail(c);
+  if (!email) return null;
+  const boss = superAdmins(c.env).has(email);
+  let a = await accountByEmail(c, email);
+  if (!a) {
+    const name = email.split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, (m) => m.toUpperCase()).slice(0, 100) || email;
+    await run(c, "INSERT OR IGNORE INTO account (name, email, role, pass_hash, must_change, epoch, created_at, last_login_at) VALUES (?,?,?,?,0,?,?,?)",
+      name, email, boss ? "admin" : "faculty", "access-only", newEpoch(), c.get("now"), c.get("now"));
+    a = await accountByEmail(c, email);
+    if (!a) return null;
+  }
+  if (a.disabled) return "off";
+  if (boss && a.role !== "admin") await run(c, "UPDATE account SET role = 'admin' WHERE id = ?", a.id);
+  return { ...meOf(a), role: boss ? "admin" : meOf(a).role, mustChange: false, viaAccess: true };
+}
+
+/** Who is signed in, or null. Sets c.get("me"). A valid Cloudflare Access sign-in comes first. */
 export async function currentMe(c: C): Promise<Me | null> {
+  if (accessConfigured(c.env)) {
+    const viaAccess = await accessMe(c);
+    if (viaAccess === "off") return null;
+    if (viaAccess) { c.set("me", viaAccess); return viaAccess; }
+  }
   const s = sess(c);
   if (!s.admin || typeof s.adminAt !== "number" || c.get("now") - s.adminAt > ADMIN_SESSION_S * 1000) return null;
   if (s.uid) {
@@ -119,15 +145,21 @@ function takeChallenge(c: C, kind: "get" | "create"): Expect | null {
 }
 
 // ── Login ────────────────────────────────────────────────────────────────────
+// With Cloudflare Access on, the main admin password is optional: without it only Access signs in.
+const setupNeeded = (c: C) => (accessConfigured(c.env) ? null : adminPasswordProblem(c.env));
+
 admin.get("/login", async (c) => {
-  const problem = adminPasswordProblem(c.env);
+  const problem = setupNeeded(c);
   if (problem) return AdminSetup(c, problem);
   if (await currentMe(c)) return c.redirect("/admin");
+  if (accessConfigured(c.env) && (await accessEmail(c))) {
+    flash(c, "Your account here is turned off. Ask the admin to turn it back on.", "error");
+  }
   return AdminLogin(c);
 });
 
 admin.post("/login", async (c) => {
-  const problem = adminPasswordProblem(c.env);
+  const problem = setupNeeded(c);
   if (problem) return AdminSetup(c, problem);
   const f = c.get("form");
   const email = cleanEmail(f.email ?? "");
@@ -140,7 +172,7 @@ admin.post("/login", async (c) => {
     return AdminLogin(c, 429, email);
   }
   if (!email) {
-    if (safeEqual(typed, c.env.ADMIN_PASSWORD!)) { await startSession(c, null); return c.redirect("/admin"); }
+    if (!adminPasswordProblem(c.env) && safeEqual(typed, c.env.ADMIN_PASSWORD!)) { await startSession(c, null); return c.redirect("/admin"); }
     await noteWrongLogin(c);
     flash(c, "Incorrect password.", "error");
     return AdminLogin(c, 200, email);
@@ -152,7 +184,7 @@ admin.post("/login", async (c) => {
   }
   let ok = false;
   if (a) {
-    ok = await checkPassword(typed, a.pass_hash);
+    ok = await checkPassword(typed, a.pass_hash);  // "access-only" never matches
     if (!ok && a.must_change) ok = await checkPassword(tidyPasscode(typed), a.pass_hash);
   } else await burnHash(typed);
   if (!a || !ok) {
@@ -203,6 +235,8 @@ admin.post("/logout", async (c) => {
   if (me?.id) await run(c, "UPDATE account SET epoch = ? WHERE id = ?", newEpoch(), me.id);
   else if (me) await bumpAdminEpoch(c);
   clearSession(c);
+  // Signed in through Cloudflare Access: end that sign-in too, or the next page signs straight back in.
+  if (me?.viaAccess) return c.redirect("/cdn-cgi/access/logout");
   return c.redirect("/admin/login");
 });
 

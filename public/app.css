@@ -93,7 +93,7 @@ p.lead { color: var(--muted); margin-bottom: 1rem; }
 .flash.success { background: color-mix(in srgb, var(--success) 12%, var(--bg)); color: var(--success); border-color: color-mix(in srgb, var(--success) 45%, var(--bg)); }
 .flash.error   { background: color-mix(in srgb, var(--error) 12%, var(--bg)); color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, var(--bg)); }
 
-input[type="text"], input[type="password"], input[type="number"], input[type="url"], input[type="file"], select, textarea {
+input[type="text"], input[type="email"], input[type="password"], input[type="number"], input[type="url"], input[type="file"], select, textarea {
   background: var(--bg); border: 1px solid var(--border); color: var(--text);
   border-radius: min(10px, var(--radius)); padding: 0.6rem 0.85rem; font-size: 0.95rem; width: 100%;
   font-family: inherit;

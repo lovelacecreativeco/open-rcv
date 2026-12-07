@@ -8,7 +8,7 @@ To make your own folder:
 
 1. Copy `open/` to a new folder, for example `brands/riverside/` (lower case, digits, `-` or `_`).
 2. Edit `riverside/brand.json` and replace `riverside/logo.svg`.
-3. Set `"BRAND": "riverside"` in `wrangler.jsonc`.
+3. Set the Worker's `BRAND` variable to `riverside` (Cloudflare dashboard: the Worker, then **Settings → Variables and Secrets**). On your own computer, put `BRAND=riverside` in `.dev.vars`.
 
 That's all. `npm run dev`, `npm test` and `npm run deploy` find new folders on their own (they regenerate `brands/index.ts`, so never edit that file). On your own computer, add `?brand=riverside` to any page to try it.
 
