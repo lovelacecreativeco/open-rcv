@@ -628,8 +628,19 @@ export function AdminPoll(c: C, d: AdminPollData) {
           <div class="form-group" style="margin-bottom:0.6rem;"><label for="r-desc">Description</label><textarea id="r-desc" name="description" maxlength={2000}>{poll.description}</textarea></div>
           <div class="form-group" style="margin-bottom:0.75rem;">
             <label for="r-top">Picks per voter</label>
-            <input type="number" id="r-top" name="top_n" value={String(poll.top_n)} min="1" max="20" style="max-width:100px;" />
-            <span class="muted" style="font-size:0.8rem;">{cap(W.voters)} pick their top {s(poll.top_n, W.entry, W.entries)}. Change this before opening the poll.</span>
+            <input type="number" id="r-top" name="top_n" value={String(poll.top_n)} min="1" max="20" style="max-width:100px;"
+              disabled={!!poll.is_open} aria-describedby="r-top-why" />
+            <span class="muted" id="r-top-why" style="font-size:0.8rem;">
+              {cap(W.voters)} pick their top {s(Math.min(poll.top_n, d.entries.length) || poll.top_n, W.entry, W.entries)}.{" "}
+              {poll.is_open
+                ? <strong class="picks-locked">Locked while the poll is open: {W.voters} already on the ballot would get a different one. Close the poll to change it.</strong>
+                : "Change this before opening the poll."}
+            </span>
+            {d.entries.length > 0 && poll.top_n >= d.entries.length ? (
+              <span class="warn-inline" style="font-size:0.8rem;">
+                That's every {W.entry} in this poll ({d.entries.length}), so {W.voters} rank them all, one screen each.{poll.top_n > d.entries.length ? ` The ballot stops at ${d.entries.length}.` : ""} Most polls use 3 to 5.
+              </span>
+            ) : null}
           </div>
           <button type="submit" class="btn btn-ghost btn-sm">Save changes</button>
         </form>
