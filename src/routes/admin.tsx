@@ -492,13 +492,16 @@ admin.post("/polls/:id/rename", async (c) => {
   const f = c.get("form");
   const name = (f.name ?? "").trim().slice(0, 200);
   if (!name) { flash(c, "Name is required.", "error"); return toPoll(c, poll.id); }
-  const topN = readTopN(f.top_n, poll.top_n);
-  if (poll.is_open && topN !== poll.top_n) {
-    flash(c, "Close the poll before changing how many picks voters make.", "error");
-    return toPoll(c, poll.id);
-  }
+  let topN = readTopN(f.top_n, poll.top_n);
+  // Picks can't change mid-vote: people already on the ballot would get a different one from
+  // people who start later. The page locks the box while open; this catches an old open tab.
+  const picksRefused = !!poll.is_open && topN !== poll.top_n;
+  if (picksRefused) topN = poll.top_n;
   await run(c, "UPDATE poll SET name = ?, description = ?, top_n = ? WHERE id = ?", name, (f.description ?? "").trim().slice(0, 2000), topN, poll.id);
-  flash(c, "Poll updated.");
+  if (picksRefused) {
+    const W = c.get("brand").config.words;
+    flash(c, `Name and description saved, but picks per voter stayed at ${poll.top_n}. It can't change while the poll is open, because ${W.voters} already on the ballot would get a different one. Close the poll, change it, then reopen.`, "error");
+  } else flash(c, "Poll updated.");
   return toPoll(c, poll.id);
 });
 

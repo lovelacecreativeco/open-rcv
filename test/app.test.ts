@@ -3,7 +3,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { env, createExecutionContext } from "cloudflare:test";
 import worker from "../src/index"; // only for the weak-secrets test: bindings differ per call
-import { Browser, BASE, DB, makePoll, adminBrowser, follow, ADMIN_PW, TEST_SECRET } from "./helpers";
+import { Browser, BASE, DB, makePoll, addEntries, adminBrowser, follow, ADMIN_PW, TEST_SECRET } from "./helpers";
 
 const T = 120_000; // the flood tests send 1000+ requests
 
@@ -914,4 +914,33 @@ describe("scan the screen", () => {
     expect(html).toContain("on this WiFi");
     expect(html).not.toContain("from this phone");
   }, T);
+});
+
+// ── Picks per voter: the reason is shown where the box is ────────────────────
+describe("picks per voter", () => {
+  it("is locked with its reason while the poll is open, and the rest still saves", async () => {
+    const pid = await makePoll({ is_open: 1, top_n: 5 });
+    await addEntries(pid, ["A", "B", "C", "D", "E", "F"]);
+    const admin = await adminBrowser("10.3.0.1");
+    const page = (await admin.get(`/admin/polls/${pid}`)).text;
+    expect(page).toMatch(/id="r-top"[^>]*disabled/);
+    expect(page).toContain("Locked while the poll is open");
+    // an old tab that still sends a new number: name saves, picks stay, and it says why
+    await admin.post(`/admin/polls/${pid}/rename`, { name: "Renamed open poll", description: "", top_n: "3" }, `/admin/polls/${pid}`);
+    const row = await DB.prepare("SELECT name, top_n FROM poll WHERE id = ?").bind(pid).first<{ name: string; top_n: number }>();
+    expect(row).toEqual({ name: "Renamed open poll", top_n: 5 });
+    expect((await admin.get(`/admin/polls/${pid}`)).text).toContain("picks per voter stayed at 5");
+  });
+
+  it("saves when closed, and warns when picks cover every entry", async () => {
+    const pid = await makePoll({ is_open: 0, top_n: 5 });
+    await addEntries(pid, ["A", "B", "C"]);
+    const admin = await adminBrowser("10.3.0.2");
+    const page = (await admin.get(`/admin/polls/${pid}`)).text;
+    expect(page).not.toMatch(/id="r-top"[^>]*disabled/);
+    expect(page).toContain("rank them all");
+    await admin.post(`/admin/polls/${pid}/rename`, { name: "Closed poll", description: "", top_n: "2" }, `/admin/polls/${pid}`);
+    expect((await DB.prepare("SELECT top_n FROM poll WHERE id = ?").bind(pid).first<{ top_n: number }>())!.top_n).toBe(2);
+    expect((await admin.get(`/admin/polls/${pid}`)).text).not.toContain("rank them all");
+  });
 });

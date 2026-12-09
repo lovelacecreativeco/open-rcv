@@ -98,3 +98,8 @@ label.check input { width: auto; accent-color: var(--accent); }
 .account-menu form { margin: 0; }
 .passcode-card { border-color: color-mix(in srgb, var(--success) 55%, var(--border)); }
 .passcode { font-size: 1.35rem; letter-spacing: 0.08em; padding: 0.15rem 0.5rem; user-select: all; }
+
+/* Picks per voter: why the box is locked, and a nudge when it asks for every entry. */
+.picks-locked { color: var(--text); font-weight: 600; }
+.warn-inline { display: block; margin-top: 0.35rem; padding-left: 0.6rem; border-left: 3px solid var(--accent2); color: var(--text); line-height: 1.45; }
+input:disabled { opacity: 0.6; cursor: not-allowed; }
